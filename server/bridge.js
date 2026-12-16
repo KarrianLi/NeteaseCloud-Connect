@@ -6,6 +6,9 @@ const path = require("path");
 const os = require("os");
 const { WebSocketServer } = require("ws");
 const Cdp = require("./lib/cdp");
+const { createAuth } = require("./lib/auth");
+const { LOGIN_REQUIRED, observeAccount, createAccountWatcher } = require("./lib/account");
+const { ScreenService, ScreenError } = require("./lib/screen");
 
 const ROOT = __dirname;
 const DATA = path.join(ROOT, "data");
@@ -16,6 +19,10 @@ fs.mkdirSync(TMP, { recursive: true });
 process.env.TEMP = TMP;
 process.env.TMP = TMP;
 const PORT = Number(process.env.PORT || 3040);
+const auth = createAuth(DATA, {
+  onClaim: function (device) { log("[pair] new device paired id=" + String(device.id).slice(0, 6)); }
+});
+const screen = new ScreenService({ log: log });
 
 function log() {
   const a = Array.prototype.slice.call(arguments);
@@ -28,9 +35,22 @@ function getApi() {
   if (!api) api = require("@neteasecloudmusicapienhanced/api");
   return api;
 }
-async function call(name, params) {
-  const r = await getApi()[name](Object.assign({ cookie: cookie }, params || {}));
+async function call(name, params, session) {
+  const c = session ? session.cookie : cookie;
+  if (!c) throw new Error(LOGIN_REQUIRED);
+  const r = await getApi()[name](Object.assign({ cookie: c }, params || {}));
   return (r && r.body) || r;
+}
+function currentSession() {
+  if (!S.loggedIn || !S.uid || !cookie) throw new Error(LOGIN_REQUIRED);
+  return { version: S.accountVersion, uid: S.uid, cookie: cookie };
+}
+function assertSession(session) {
+  if (!S.loggedIn || S.accountVersion !== session.version || S.uid !== session.uid) {
+    const e = new Error("网易云账号已切换，请重试");
+    e.code = "ACCOUNT_CHANGED";
+    throw e;
+  }
 }
 
 // ---------------- 状态 ----------------
@@ -39,9 +59,10 @@ const S = {
   st: 0, mode: "playOrder", vol: 0.6, track: null, qlen: 0, qsig: "", playId: "",
   scene: "", href: "", text: "",
   posBase: 0, posAt: Date.now(),
-  uid: "", nick: ""
+  uid: "", nick: "", loggedIn: false, accountVersion: 0, likedId: ""
 };
 let cookie = "";
+const accounts = createAccountWatcher({ settleMs: 650 });
 
 function duration() { return (S.track && S.track.dur) || 0; }
 function posNow() {
@@ -210,8 +231,10 @@ async function playTrackInPlaylist(playlistId, trackId) {
 
 async function playSongById(songId) {
   await refreshState();
+  const session = currentSession();
   if (S.track && String(S.track.id) === String(songId)) return true;
-  const detail = await call("song_detail", { ids: String(songId) });
+  const detail = await call("song_detail", { ids: String(songId) }, session);
+  assertSession(session);
   const songs = (detail && detail.songs) || [];
   if (!songs.length) throw new Error("歌曲不存在");
   const song = songs[0];
@@ -281,25 +304,30 @@ function coverOf(url) {
 function fmtTime(ms) { return Math.round((ms || 0) / 1000); }
 
 async function getHome() {
-  if (!S.uid) await readHost();
-  const r = await call("user_playlist", { uid: S.uid, limit: 100, offset: 0 });
+  const session = currentSession();
+  const r = await call("user_playlist", { uid: session.uid, limit: 100, offset: 0 }, session);
+  assertSession(session);
   const list = (r && r.playlist) || [];
+  let likedId = "";
   const out = list.map(function (p) {
-    if (p.specialType === 5) S.likedId = String(p.id);
+    if (p.specialType === 5) likedId = String(p.id);
     return { id: String(p.id), name: p.name, count: p.trackCount || 0, cover: coverOf(p.coverImgUrl), special: p.specialType === 5 };
   });
-  return { nick: S.nick, uid: S.uid, playlists: out };
+  S.likedId = likedId;
+  return { nick: S.nick, uid: session.uid, playlists: out };
 }
 
-async function getLikedTracks() {
-  if (!S.uid) await readHost();
-  const r = await call("likelist", { uid: S.uid });
+async function getLikedTracks(session) {
+  const sess = session || currentSession();
+  const r = await call("likelist", { uid: sess.uid }, sess);
+  assertSession(sess);
   const ids = (r && r.ids) || [];
   const out = [];
   for (let i = 0; i < ids.length; i += 500) {
     const chunk = ids.slice(i, i + 500).map(String).join(",");
     if (!chunk) break;
-    const d = await call("song_detail", { ids: chunk });
+    const d = await call("song_detail", { ids: chunk }, sess);
+    assertSession(sess);
     const songs = (d && d.songs) || [];
     songs.forEach(function (t) {
       out.push({ id: String(t.id), name: t.name, ar: (t.ar || t.artists || []).map(function (a) { return a.name; }).join(" / "), dt: fmtTime(t.dt || t.duration), fee: t.fee || 0 });
@@ -309,12 +337,14 @@ async function getLikedTracks() {
 }
 
 async function getPlaylist(id) {
-  const r = await call("playlist_detail", { id: String(id), s: 0 });
+  const session = currentSession();
+  const r = await call("playlist_detail", { id: String(id), s: 0 }, session);
+  assertSession(session);
   const p = (r && r.playlist) || null;
   if (!p) throw new Error("歌单不存在");
   const isLiked = p.specialType === 5 || String(id) === String(S.likedId || "");
   if (isLiked) {
-    const liked = await getLikedTracks();
+    const liked = await getLikedTracks(session);
     if (liked.length) {
       return { id: String(p.id), name: p.name, cover: coverOf(p.coverImgUrl), count: liked.length, tracks: liked, liked: true };
     }
@@ -327,7 +357,8 @@ async function getPlaylist(id) {
       const all = [];
       const total = p.trackCount || 0;
       for (let off = 0; off < Math.max(total, 1); off += 1000) {
-        const rr = await call("playlist_track_all", { id: String(id), limit: 1000, offset: off });
+        const rr = await call("playlist_track_all", { id: String(id), limit: 1000, offset: off }, session);
+        assertSession(session);
         const songs = (rr && rr.songs) || [];
         if (!songs.length) break;
         songs.forEach(function (t) {
@@ -336,8 +367,9 @@ async function getPlaylist(id) {
         if (songs.length < 1000) break;
       }
       if (all.length) tracks = all;
-    } catch (e) {}
+    } catch (e) { if (e && e.code === "ACCOUNT_CHANGED") throw e; }
   }
+  assertSession(session);
   return { id: String(p.id), name: p.name, cover: coverOf(p.coverImgUrl), count: p.trackCount || tracks.length, tracks: tracks };
 }
 
@@ -348,21 +380,52 @@ async function getQueue() {
   return { items: items, curIndex: items.findIndex(function (x) { return x.cur; }) };
 }
 
+const HOST_EXPR = "(function(){try{var h=window.__STORE.getState().host||{};return JSON.stringify({uid:String(h.uid||\"\"),nick:h.nickName||h.userName||\"\",isAnonymous:h.isAnonymous===true})}catch(e){return JSON.stringify({error:String((e&&e.message)||e)})}})()";
 async function readHost() {
-  const raw = await cdp.evaluate("(function(){try{var h=window.__STORE.getState().host||{};return JSON.stringify({uid:String(h.uid||\"\"),nick:h.nickName||h.userName||\"\"})}catch(e){return \"{}\"}})()");
-  try { const h = JSON.parse(raw); S.uid = h.uid || S.uid; S.nick = h.nick || S.nick; } catch (e) {}
+  const raw = await cdp.evaluate(HOST_EXPR);
+  if (typeof raw !== "string") throw new Error("无法读取客户端账号状态");
+  const h = JSON.parse(raw);
+  if (!h || h.error) throw new Error("无法读取客户端账号状态" + (h && h.error ? ": " + h.error : ""));
+  return h;
+}
+function resetAccountData() {
+  S.busy = ""; S.st = 0; S.track = null; S.qlen = 0; S.qsig = ""; S.playId = "";
+  S.scene = ""; S.href = ""; S.text = ""; S.posBase = 0; S.posAt = Date.now();
+  S.likedId = "";
+  lastSig = "";
+  lyricCache.clear();
+  imgCache.clear();
+}
+function applyAccountObservation(obs, rawCookie, immediate) {
+  const r = accounts.observe(obs, Date.now(), !!immediate);
+  const acc = r.state;
+  if (r.changed) {
+    S.loggedIn = acc.loggedIn; S.uid = acc.uid; S.nick = acc.nick; S.accountVersion = r.version;
+    cookie = acc.loggedIn ? rawCookie : "";
+    resetAccountData();
+    if (r.initial) log("[account] " + (acc.loggedIn ? "uid=" + acc.uid : "logged-out"));
+    else log("[account] switched " + ((r.previous && r.previous.uid) || "logged-out") + " -> " + (acc.uid || "logged-out"));
+  } else if (obs.key === acc.key) {
+    // Keep the latest cookie only for the committed login, never for a pending candidate.
+    cookie = acc.loggedIn ? rawCookie : "";
+    if (r.nickChanged) S.nick = acc.nick;
+  }
+  return r;
 }
 
 // ---------------- 广播 ----------------
 let wss = null;
 function snapshot() {
+  const acc = accounts.current();
   return {
     type: "state",
     connected: S.connected, err: S.err, busy: S.busy,
     st: S.st, mode: S.mode, vol: S.vol, track: S.track,
     pos: Math.round(posNow() * 10) / 10, dur: Math.round(duration() * 10) / 10,
     qlen: S.qlen, qsig: S.qsig, scene: S.scene, href: S.href, text: S.text,
-    nick: S.nick, ts: Date.now()
+    nick: S.nick,
+    account: { loggedIn: S.loggedIn, uid: S.uid, nick: S.nick, sid: (acc && acc.sid) || "", version: S.accountVersion },
+    screen: screen.snapshot(), ts: Date.now()
   };
 }
 function broadcast() {
@@ -383,12 +446,12 @@ async function boot() {
   try {
     await cdp.connect();
     await cdp.ensureStore();
-    cookie = await cdp.cookies();
-    if (!cookie) throw new Error("无法读取客户端登录态");
-    await readHost();
+    const host = await readHost();
+    const rawCookie = await cdp.cookies();
+    applyAccountObservation(observeAccount(host, rawCookie), rawCookie, true);
     await refreshState();
-    S.connected = true; S.err = "";
-    log("[boot] OK uid=" + S.uid + " nick=" + S.nick + " track=" + (S.track ? S.track.name : "-"));
+    S.connected = true; S.err = S.loggedIn ? "" : LOGIN_REQUIRED;
+    log("[boot] OK account=" + (S.loggedIn ? "uid=" + S.uid : "logged-out") + " track=" + (S.track ? S.track.name : "-"));
     broadcast();
     pollTimer = setInterval(tick, 900);
   } catch (e) {
@@ -403,8 +466,11 @@ let failCount = 0;
 async function tick() {
   try {
     const d = await refreshState();
+    const host = await readHost();
+    const rawCookie = await cdp.cookies();
+    applyAccountObservation(observeAccount(host, rawCookie), rawCookie, false);
     failCount = 0;
-    if (!S.connected) { S.connected = true; S.err = ""; }
+    S.connected = true; S.err = S.loggedIn ? "" : LOGIN_REQUIRED;
     const sig = d.qsig + "|" + d.st + "|" + (d.track ? d.track.id : "");
     broadcast();
     if (sig !== lastSig) { lastSig = sig; }
@@ -520,34 +586,81 @@ function lanIp() {
   return "127.0.0.1";
 }
 
+async function pairPayload() {
+  const ip = lanIp();
+  const url = "http://" + ip + ":" + PORT + "/";
+  const code = auth.pairingCode();
+  const pairUrl = url + "#pair=" + code;
+  let qr = "";
+  try {
+    qr = await require("qrcode").toDataURL(pairUrl, { margin: 1, width: 260, errorCorrectionLevel: "M", color: { dark: "#0a0a0cff", light: "#ffffffff" } });
+  } catch (e) { log("[pair] qr failed " + String(e && e.message || e)); }
+  return { ip: ip, port: PORT, url: url, pairUrl: pairUrl, pairingCode: code, qr: qr };
+}
+
+function unauthorized(res) {
+  sendJson(res, 401, { error: "需要配对", code: "UNAUTHORIZED" });
+}
+
+function screenFailure(res, e) {
+  if (!(e instanceof ScreenError)) throw e;
+  return sendJson(res, e.code === "HELPER_UNAVAILABLE" ? 503 : 409, {
+    ok: false, error: e.message, code: e.code, status: screen.snapshot()
+  });
+}
+
 const server = http.createServer(async function (req, res) {
   const u = new URL(req.url, "http://x");
   const p = u.pathname;
   try {
+    // Pairing claim is the only unauthenticated API that accepts a credential.
+    // It is rate-limited per source IP inside auth.claim().
+    if (p === "/api/pair/claim") {
+      if (req.method !== "POST") return sendJson(res, 405, { error: "method not allowed" });
+      const body = await readBody(req);
+      const result = auth.claim(body.code, req.socket.remoteAddress);
+      if (!result.ok) return sendJson(res, result.status, { error: result.error, code: "PAIR_FAILED" });
+      return sendJson(res, 200, { ok: true, token: result.token, deviceId: result.deviceId });
+    }
+    // Album covers are loaded with <img src>, which cannot attach a custom header.
+    // This endpoint only proxies an image URL and is intentionally left public.
+    if (p === "/api/img") return proxyImg(u.searchParams.get("u") || "", res);
+    if (p === "/api/pair") {
+      if (req.method !== "GET") return sendJson(res, 405, { error: "method not allowed" });
+      // The PC (loopback) may read the pairing code so the desktop browser can pair
+      // itself automatically; an already-paired device may also show the QR again.
+      if (!auth.isLoopback(req.socket.remoteAddress) && !auth.verifyRequest(req)) return unauthorized(res);
+      return sendJson(res, 200, await pairPayload());
+    }
+    if (p.startsWith("/api/") && !auth.verifyRequest(req)) return unauthorized(res);
     if (p === "/api/status") return sendJson(res, 200, snapshot());
+    if (p === "/api/screen/status") return sendJson(res, 200, { ok: true, status: screen.snapshot() });
     if (p === "/api/home") return sendJson(res, 200, await getHome());
     if (p === "/api/playlist") return sendJson(res, 200, await getPlaylist(u.searchParams.get("id")));
     if (p === "/api/queue") return sendJson(res, 200, await getQueue());
     if (p === "/api/lyric") return sendJson(res, 200, await getLyric(u.searchParams.get("id")));
     if (p === "/api/search") {
       const q = u.searchParams.get("q") || "";
-      const r = await call("cloudsearch", { keywords: q, type: 1, limit: 30 });
+      const session = currentSession();
+      const r = await call("cloudsearch", { keywords: q, type: 1, limit: 30 }, session);
+      assertSession(session);
       const songs = ((r && r.result && r.result.songs) || []).map(function (s) {
         return { id: String(s.id), name: s.name, ar: (s.ar || []).map(function (a) { return a.name; }).join(" / "), album: (s.al && s.al.name) || "", cover: coverOf(s.al && s.al.picUrl), dt: fmtTime(s.dt), fee: s.fee || 0 };
       });
       return sendJson(res, 200, { songs: songs });
     }
-    if (p === "/api/img") return proxyImg(u.searchParams.get("u") || "", res);
-    if (p === "/api/pair") {
-      const url = "http://" + lanIp() + ":" + PORT + "/";
-      let qr = "";
-      try {
-        qr = await require("qrcode").toDataURL(url, { margin: 1, width: 260, errorCorrectionLevel: "M", color: { dark: "#0a0a0cff", light: "#ffffffff" } });
-      } catch (e) { log("[pair] qr failed " + String(e && e.message || e)); }
-      return sendJson(res, 200, { ip: lanIp(), port: PORT, url: url, qr: qr });
-    }
     if (req.method === "POST") {
       const body = await readBody(req);
+      if (p === "/api/screen/off") {
+        let status;
+        try { status = await screen.turnOff(); } catch (e) { return screenFailure(res, e); }
+        return sendJson(res, 200, { ok: true, status: status });
+      }
+      if (p === "/api/screen/on") {
+        let status;
+        try { status = await screen.turnOn(); } catch (e) { return screenFailure(res, e); }
+        return sendJson(res, 200, { ok: true, status: status });
+      }
       if (p === "/api/play/playlist") {
         await loadPlaylistIntoClient(body.id);
         return sendJson(res, 200, { ok: true, state: snapshot() });
@@ -579,19 +692,53 @@ const server = http.createServer(async function (req, res) {
     return serveStatic(p.replace(/^\//, ""), res);
   } catch (e) {
     log("[http] " + p + " -> " + String((e && e.message) || e));
+    if (e && e.code === "ACCOUNT_CHANGED") return sendJson(res, 409, { error: String(e.message || e), code: "ACCOUNT_CHANGED" });
     sendJson(res, 500, { error: String((e && e.message) || e) });
   }
 });
 
-wss = new WebSocketServer({ server: server, path: "/ws" });
+wss = new WebSocketServer({ noServer: true });
+server.on("upgrade", function (req, socket, head) {
+  let u;
+  try { u = new URL(req.url, "http://x"); } catch (e) { socket.destroy(); return; }
+  if (u.pathname !== "/ws") { socket.destroy(); return; }
+  const token = u.searchParams.get("token") || auth.tokenFromRequest(req);
+  if (!auth.verify(token)) {
+    try { socket.write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"); } catch (e) {}
+    socket.destroy();
+    return;
+  }
+  wss.handleUpgrade(req, socket, head, function (ws) { wss.emit("connection", ws, req); });
+});
 wss.on("connection", function (ws) {
   try { ws.send(JSON.stringify(snapshot())); } catch (e) {}
   ws.on("error", function () {});
 });
+screen.on("status", function () { broadcast(); });
 
 server.listen(PORT, "0.0.0.0", function () {
   log("遥控服务已启动: http://" + lanIp() + ":" + PORT + "/  (本机 http://127.0.0.1:" + PORT + "/)");
+  screen.start();
   boot();
 });
+
+let shuttingDown = false;
+function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  log("[exit] " + signal + ", restoring normal display control");
+  try { clearInterval(pollTimer); } catch (e) {}
+  try { wss.clients.forEach(function (c) { try { c.close(); } catch (e) {} }); } catch (e) {}
+  let finished = false;
+  function done() {
+    if (finished) return;
+    finished = true;
+    process.exit(0);
+  }
+  const fallback = setTimeout(done, 1800);
+  if (typeof fallback.unref === "function") fallback.unref();
+  Promise.resolve(screen.stop()).then(done, done);
+}
+["SIGINT", "SIGTERM", "SIGBREAK"].forEach(function (sig) { process.on(sig, function () { shutdown(sig); }); });
 
 process.on("uncaughtException", function (e) { log("[fatal] " + (e && e.stack || e)); });

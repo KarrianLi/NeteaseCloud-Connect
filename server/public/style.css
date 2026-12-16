@@ -29,6 +29,12 @@ input{font:inherit}
 .icon-btn{width:38px;height:38px;border-radius:12px;display:grid;place-items:center;color:var(--txt);opacity:.9}
 .icon-btn:active{background:rgba(255,255,255,.08)}
 .icon-btn svg{width:20px;height:20px}
+.screen-btn{transition:background .25s,color .25s,opacity .25s}
+.screen-btn.guarded{color:#ff7a85;background:rgba(255,59,78,.14)}
+.screen-btn.guarded:active{background:rgba(255,59,78,.24)}
+.screen-btn.pending{color:var(--accent2);animation:screenPulse 1s ease-in-out infinite}
+.screen-btn.unavailable{opacity:.38}
+@keyframes screenPulse{0%,100%{opacity:1}50%{opacity:.4}}
 
 .main{position:relative;z-index:2;flex:1 1 auto;overflow-y:auto;-webkit-overflow-scrolling:touch;
   padding:6px 16px calc(96px + var(--safe-b))}
@@ -203,11 +209,25 @@ input[type=range]::-moz-range-thumb{width:12px;height:12px;border:0;border-radiu
 .pair-modal{position:fixed;inset:0;z-index:60;display:flex;align-items:center;justify-content:center;padding:24px;
   background:rgba(0,0,0,.68);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px)}
 .pair-card{width:100%;max-width:320px;background:#16161c;border:1px solid var(--line);border-radius:22px;padding:22px 20px 18px;
-  text-align:center;box-shadow:0 24px 60px rgba(0,0,0,.6)}
+  text-align:center;box-shadow:0 24px 60px rgba(0,0,0,.6);max-height:calc(100vh - 32px);max-height:calc(100dvh - 32px);overflow-y:auto}
 .pair-card h3{margin:0 0 6px;font-size:17px;font-weight:700}
 .pair-tip{margin:0 0 16px;font-size:12px;line-height:1.5;color:var(--dim)}
 .pair-qr{width:224px;height:224px;border-radius:14px;display:block;margin:0 auto 14px;background:#fff}
-.pair-url{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;color:var(--txt);word-break:break-all;margin-bottom:16px;opacity:.85}
+.pair-url{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;color:var(--txt);word-break:break-all;margin-bottom:10px;opacity:.85}
+.pair-code{font-size:12px;color:var(--dim);margin:0 0 10px}
+.pair-code b{display:inline-block;margin-left:6px;padding:3px 9px;border-radius:8px;background:#24242c;color:#fff;
+  font:700 16px ui-monospace,Menlo,Consolas,monospace;letter-spacing:2px}
+.pair-sub{margin:0 0 14px;font-size:11px;line-height:1.5;color:var(--dim2)}
+.pair-gate{z-index:80}
+.pair-gate .pair-card{max-width:300px}
+.pair-input{width:100%;height:48px;margin:4px 0 0;padding:0 14px;border-radius:13px;border:1px solid var(--line);
+  background:#0d0d11;color:var(--txt);font-size:18px;font-weight:700;letter-spacing:2px;text-align:center;outline:0}
+.pair-input:focus{border-color:rgba(255,59,78,.65);box-shadow:0 0 0 3px rgba(255,59,78,.14)}
+.pair-input::placeholder{font-size:13px;font-weight:400;letter-spacing:1px;color:var(--dim2)}
+.pair-error{min-height:18px;margin:8px 0 10px;font-size:12px;line-height:1.5;color:#ff7a85}
+.pair-submit{width:100%;height:44px;border-radius:13px;background:var(--accent);color:#fff;font-size:15px;font-weight:650}
+.pair-submit:disabled{opacity:.55}
+.pair-help{margin:12px 0 0;font-size:11px;line-height:1.5;color:var(--dim2)}
 .pair-actions{display:flex;gap:10px}
 .pair-actions button{flex:1;height:42px;border:0;border-radius:12px;font-size:14px;font-weight:600}
 .pair-copy{background:#24242c;color:var(--txt)}

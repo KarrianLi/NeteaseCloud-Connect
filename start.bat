@@ -72,9 +72,9 @@ if not errorlevel 1 (
   call :show_url
   echo.
   echo   Double-click stop.bat to stop it.
-  echo   This window will hide in 10 seconds.
+  echo   Press Enter to hide this window.
   echo.
-  timeout /t 10 /nobreak >nul
+  set /p "WAIT=" >nul
   exit /b 0
 )
 
@@ -95,9 +95,9 @@ call :show_url
 echo.
 echo   Double-click stop.bat to stop it.
 echo   Run start.bat again at any time to see this address.
-echo   This window will hide in 10 seconds.
+echo   Press Enter to hide this window.
 echo.
-timeout /t 10 /nobreak >nul
+set /p "WAIT=" >nul
 exit /b 0
 
 :run_quiet
@@ -125,6 +125,8 @@ goto :wait_port_loop
 
 :show_url
 set "URL="
+set "CODE="
+if exist "%CDATA%\pairing-code.txt" set /p CODE=<"%CDATA%\pairing-code.txt"
 set "URLF=%CDATA%\nc_url.txt"
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$u=''; $p='%SLOG%'; if (Test-Path -LiteralPath $p) { $m=@(Select-String -LiteralPath $p -Pattern 'http://[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:%PORT%/' -Encoding UTF8 -ErrorAction SilentlyContinue); if ($m.Count -gt 0) { $u=[regex]::Match($m[$m.Count-1].Line,'http://[0-9.]+:%PORT%/').Value } }; if ($u) { $u }" > "%URLF%" 2>nul
 if exist "%URLF%" set /p URL=<"%URLF%"
@@ -134,6 +136,9 @@ if not defined URL set "URL=http://127.0.0.1:%PORT%/"
 echo.
 echo   Open on your phone:  %URL%
 echo   On this PC:          http://127.0.0.1:%PORT%/
+if defined CODE echo   Pairing code:        %CODE%
+echo   New phone: open the PC page and click the link icon to scan the QR code.
+echo   PC hotkey:           Ctrl+Alt+Shift+F10  (any keyboard or mouse input wakes)
 exit /b 0
 
 :lan_url
