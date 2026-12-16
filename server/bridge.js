@@ -6,6 +6,8 @@ const path = require("path");
 const os = require("os");
 const { WebSocketServer } = require("ws");
 const Cdp = require("./lib/cdp");
+const { createAuth } = require("./lib/auth");
+const { ScreenService, ScreenError } = require("./lib/screen");
 
 const ROOT = __dirname;
 const DATA = path.join(ROOT, "data");
@@ -16,6 +18,10 @@ fs.mkdirSync(TMP, { recursive: true });
 process.env.TEMP = TMP;
 process.env.TMP = TMP;
 const PORT = Number(process.env.PORT || 3040);
+const auth = createAuth(DATA, {
+  onClaim: function (device) { log("[pair] new device paired id=" + String(device.id).slice(0, 6)); }
+});
+const screen = new ScreenService({ log: log });
 
 function log() {
   const a = Array.prototype.slice.call(arguments);
@@ -362,7 +368,7 @@ function snapshot() {
     st: S.st, mode: S.mode, vol: S.vol, track: S.track,
     pos: Math.round(posNow() * 10) / 10, dur: Math.round(duration() * 10) / 10,
     qlen: S.qlen, qsig: S.qsig, scene: S.scene, href: S.href, text: S.text,
-    nick: S.nick, ts: Date.now()
+    nick: S.nick, screen: screen.snapshot(), ts: Date.now()
   };
 }
 function broadcast() {
@@ -520,11 +526,55 @@ function lanIp() {
   return "127.0.0.1";
 }
 
+async function pairPayload() {
+  const ip = lanIp();
+  const url = "http://" + ip + ":" + PORT + "/";
+  const code = auth.pairingCode();
+  const pairUrl = url + "#pair=" + code;
+  let qr = "";
+  try {
+    qr = await require("qrcode").toDataURL(pairUrl, { margin: 1, width: 260, errorCorrectionLevel: "M", color: { dark: "#0a0a0cff", light: "#ffffffff" } });
+  } catch (e) { log("[pair] qr failed " + String(e && e.message || e)); }
+  return { ip: ip, port: PORT, url: url, pairUrl: pairUrl, pairingCode: code, qr: qr };
+}
+
+function unauthorized(res) {
+  sendJson(res, 401, { error: "需要配对", code: "UNAUTHORIZED" });
+}
+
+function screenFailure(res, e) {
+  if (!(e instanceof ScreenError)) throw e;
+  return sendJson(res, e.code === "HELPER_UNAVAILABLE" ? 503 : 409, {
+    ok: false, error: e.message, code: e.code, status: screen.snapshot()
+  });
+}
+
 const server = http.createServer(async function (req, res) {
   const u = new URL(req.url, "http://x");
   const p = u.pathname;
   try {
+    // Pairing claim is the only unauthenticated API that accepts a credential.
+    // It is rate-limited per source IP inside auth.claim().
+    if (p === "/api/pair/claim") {
+      if (req.method !== "POST") return sendJson(res, 405, { error: "method not allowed" });
+      const body = await readBody(req);
+      const result = auth.claim(body.code, req.socket.remoteAddress);
+      if (!result.ok) return sendJson(res, result.status, { error: result.error, code: "PAIR_FAILED" });
+      return sendJson(res, 200, { ok: true, token: result.token, deviceId: result.deviceId });
+    }
+    // Album covers are loaded with <img src>, which cannot attach a custom header.
+    // This endpoint only proxies an image URL and is intentionally left public.
+    if (p === "/api/img") return proxyImg(u.searchParams.get("u") || "", res);
+    if (p === "/api/pair") {
+      if (req.method !== "GET") return sendJson(res, 405, { error: "method not allowed" });
+      // The PC (loopback) may read the pairing code so the desktop browser can pair
+      // itself automatically; an already-paired device may also show the QR again.
+      if (!auth.isLoopback(req.socket.remoteAddress) && !auth.verifyRequest(req)) return unauthorized(res);
+      return sendJson(res, 200, await pairPayload());
+    }
+    if (p.startsWith("/api/") && !auth.verifyRequest(req)) return unauthorized(res);
     if (p === "/api/status") return sendJson(res, 200, snapshot());
+    if (p === "/api/screen/status") return sendJson(res, 200, { ok: true, status: screen.snapshot() });
     if (p === "/api/home") return sendJson(res, 200, await getHome());
     if (p === "/api/playlist") return sendJson(res, 200, await getPlaylist(u.searchParams.get("id")));
     if (p === "/api/queue") return sendJson(res, 200, await getQueue());
@@ -537,17 +587,18 @@ const server = http.createServer(async function (req, res) {
       });
       return sendJson(res, 200, { songs: songs });
     }
-    if (p === "/api/img") return proxyImg(u.searchParams.get("u") || "", res);
-    if (p === "/api/pair") {
-      const url = "http://" + lanIp() + ":" + PORT + "/";
-      let qr = "";
-      try {
-        qr = await require("qrcode").toDataURL(url, { margin: 1, width: 260, errorCorrectionLevel: "M", color: { dark: "#0a0a0cff", light: "#ffffffff" } });
-      } catch (e) { log("[pair] qr failed " + String(e && e.message || e)); }
-      return sendJson(res, 200, { ip: lanIp(), port: PORT, url: url, qr: qr });
-    }
     if (req.method === "POST") {
       const body = await readBody(req);
+      if (p === "/api/screen/off") {
+        let status;
+        try { status = await screen.turnOff(); } catch (e) { return screenFailure(res, e); }
+        return sendJson(res, 200, { ok: true, status: status });
+      }
+      if (p === "/api/screen/on") {
+        let status;
+        try { status = await screen.turnOn(); } catch (e) { return screenFailure(res, e); }
+        return sendJson(res, 200, { ok: true, status: status });
+      }
       if (p === "/api/play/playlist") {
         await loadPlaylistIntoClient(body.id);
         return sendJson(res, 200, { ok: true, state: snapshot() });
@@ -583,15 +634,48 @@ const server = http.createServer(async function (req, res) {
   }
 });
 
-wss = new WebSocketServer({ server: server, path: "/ws" });
+wss = new WebSocketServer({ noServer: true });
+server.on("upgrade", function (req, socket, head) {
+  let u;
+  try { u = new URL(req.url, "http://x"); } catch (e) { socket.destroy(); return; }
+  if (u.pathname !== "/ws") { socket.destroy(); return; }
+  const token = u.searchParams.get("token") || auth.tokenFromRequest(req);
+  if (!auth.verify(token)) {
+    try { socket.write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"); } catch (e) {}
+    socket.destroy();
+    return;
+  }
+  wss.handleUpgrade(req, socket, head, function (ws) { wss.emit("connection", ws, req); });
+});
 wss.on("connection", function (ws) {
   try { ws.send(JSON.stringify(snapshot())); } catch (e) {}
   ws.on("error", function () {});
 });
+screen.on("status", function () { broadcast(); });
 
 server.listen(PORT, "0.0.0.0", function () {
   log("遥控服务已启动: http://" + lanIp() + ":" + PORT + "/  (本机 http://127.0.0.1:" + PORT + "/)");
+  screen.start();
   boot();
 });
+
+let shuttingDown = false;
+function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  log("[exit] " + signal + ", restoring normal display control");
+  try { clearInterval(pollTimer); } catch (e) {}
+  try { wss.clients.forEach(function (c) { try { c.close(); } catch (e) {} }); } catch (e) {}
+  let finished = false;
+  function done() {
+    if (finished) return;
+    finished = true;
+    process.exit(0);
+  }
+  const fallback = setTimeout(done, 1800);
+  if (typeof fallback.unref === "function") fallback.unref();
+  Promise.resolve(screen.stop()).then(done, done);
+}
+["SIGINT", "SIGTERM", "SIGBREAK"].forEach(function (sig) { process.on(sig, function () { shutdown(sig); }); });
 
 process.on("uncaughtException", function (e) { log("[fatal] " + (e && e.stack || e)); });

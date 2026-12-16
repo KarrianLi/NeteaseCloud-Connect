@@ -20,7 +20,9 @@
     link: '<path d="M10 14a4 4 0 0 0 5.7 0l2.6-2.6a4 4 0 0 0-5.7-5.7L11.4 7"/><path d="M14 10a4 4 0 0 0-5.7 0l-2.6 2.6a4 4 0 0 0 5.7 5.7L13 17"/>',
     music: '<path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.6"/><circle cx="16.5" cy="16" r="2.6"/>',
     lyric: '<path d="M4 7h16M4 11.6h11.5M4 16.2h8"/><circle cx="18.4" cy="15.6" r="2.1" fill="currentColor" stroke="none"/>',
-    heart: '<path d="M12 20s-7-4.4-7-9.2A4 4 0 0 1 12 7.6 4 4 0 0 1 19 10.8C19 15.6 12 20 12 20z"/>'
+    heart: '<path d="M12 20s-7-4.4-7-9.2A4 4 0 0 1 12 7.6 4 4 0 0 1 19 10.8C19 15.6 12 20 12 20z"/>',
+    screenOff: '<rect x="3" y="4.5" width="18" height="12" rx="2.2"/><path d="M8.5 20h7M12 16.5V20"/><path d="M9.2 8.8l5.6 4.4M14.8 8.8l-5.6 4.4"/>',
+    screenOn: '<rect x="3" y="4.5" width="18" height="12" rx="2.2"/><path d="M8.5 20h7M12 16.5V20"/><circle cx="12" cy="10.5" r="2.2"/><path d="M12 6.9v.9M12 13.2v.9M8.4 10.5h.9M14.7 10.5h.9M9.5 8l.7.7M13.8 12.3l.7.7M14.5 8l-.7.7M10.2 12.3l-.7.7"/>'
   };
 
   function icon(name, size) {
@@ -43,8 +45,10 @@ var S = {
     syncAt: 0, view: "home", playlistId: null, playlist: null,
     dragging: false, dragVal: 0, queue: null, ws: null, err: "",
     lyricOn: false, lyricId: "", lyricLines: [], lyricIdx: -1, lyricLoading: false, lyricFetched: false, lyricErr: "",
-    lyricOffset: 0
+    lyricOffset: 0, token: "", paired: false, recovering: false, retryTimer: null, reconnectTimer: null,
+    screenBusy: false, screen: { available: false, state: "awake", guard: "off", display: "unknown", reason: "starting", errorCode: "", hotkey: "", hotkeyRegistered: false }
   };
+  try { S.token = localStorage.getItem("mr.deviceToken") || ""; } catch (e) {}
 
   /* global lyric offset (seconds): + later, - earlier; persisted across songs */
   try {
@@ -70,14 +74,176 @@ var S = {
     clearTimeout(t._t);
     t._t = setTimeout(function () { t.classList.remove("show"); }, 2600);
   }
+  function getToken() {
+    try { return localStorage.getItem("mr.deviceToken") || ""; } catch (e) { return S.token || ""; }
+  }
+  function setToken(t) {
+    S.token = t || "";
+    try {
+      if (S.token) localStorage.setItem("mr.deviceToken", S.token);
+      else localStorage.removeItem("mr.deviceToken");
+    } catch (e) {}
+  }
   function api(path, body) {
     var opt = { headers: { "Content-Type": "application/json" } };
+    if (S.token) opt.headers["X-Device-Token"] = S.token;
     if (body) { opt.method = "POST"; opt.body = JSON.stringify(body); }
     return fetch(path, opt).then(function (r) {
-      return r.json().then(function (j) {
-        if (!r.ok) throw new Error(j && j.error ? j.error : ("HTTP " + r.status));
+      return r.json().catch(function () { return {}; }).then(function (j) {
+        if (r.status === 401) {
+          recoverAuth("配对已失效，请重新输入电脑上的配对码");
+          var ue = new Error("需要重新配对"); ue.code = "UNAUTHORIZED"; throw ue;
+        }
+        if (!r.ok) {
+          var err = new Error(j && j.error ? j.error : ("HTTP " + r.status));
+          err.code = (j && j.code) || "";
+          throw err;
+        }
         return j;
       });
+    });
+  }
+  /* ---------- pairing ---------- */
+  function claimPairingCode(code) {
+    return fetch("/api/pair/claim", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code: String(code == null ? "" : code).replace(/\D/g, "") })
+    }).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (j) {
+        if (!r.ok || !j.token) {
+          var e = new Error(j.error || ("配对失败（HTTP " + r.status + "）"));
+          e.code = j.code || "";
+          throw e;
+        }
+        setToken(j.token);
+        return j;
+      });
+    });
+  }
+  function verifyToken() {
+    var opt = { headers: S.token ? { "X-Device-Token": S.token } : {} };
+    return fetch("/api/screen/status", opt).then(function (r) {
+      if (r.status === 200) return "ok";
+      if (r.status === 401) return "unauthorized";
+      return "error";
+    }).catch(function () { return "error"; });
+  }
+  function tryLocalPair() {
+    // On the PC itself the bridge lets the local browser read the pairing code.
+    // From a phone this returns 401, so no code is ever exposed to an unpaired device.
+    return fetch("/api/pair").then(function (r) {
+      if (!r.ok) return null;
+      return r.json();
+    }).then(function (d) {
+      if (!d || !d.pairingCode) return false;
+      return claimPairingCode(d.pairingCode).then(function () { return true; }, function () { return false; });
+    }).catch(function () { return false; });
+  }
+  function takeHashCode() {
+    var m = /(?:^|[#&])pair=([^&]+)/.exec(location.hash || "");
+    if (!m) return "";
+    var raw = m[1];
+    try { raw = decodeURIComponent(raw); } catch (e) {}
+    var code = String(raw).replace(/\D/g, "").slice(0, 8);
+    try {
+      if (window.history && history.replaceState) history.replaceState(null, "", location.pathname + location.search);
+      else location.hash = "";
+    } catch (e) {}
+    return code;
+  }
+  function dropSocket() {
+    clearTimeout(S.reconnectTimer); S.reconnectTimer = null;
+    var ws = S.ws; S.ws = null;
+    if (ws) {
+      ws.onmessage = null; ws.onclose = null; ws.onerror = null;
+      try { ws.close(); } catch (e) {}
+    }
+    setConn(false);
+  }
+  function recoverAuth(reason) {
+    if (S.recovering) return;
+    S.recovering = true;
+    S.paired = false;
+    dropSocket();
+    setToken("");
+    tryLocalPair().then(function (ok) {
+      S.recovering = false;
+      if (ok) onPaired();
+      else showPairGate(reason || "");
+    });
+  }
+  function showPairGate(message) {
+    var old = document.getElementById("pairGate");
+    if (old) old.parentNode.removeChild(old);
+    var m = document.createElement("div");
+    m.id = "pairGate";
+    m.className = "pair-modal pair-gate";
+    m.innerHTML = '<div class="pair-card">' +
+      '<h3>连接电脑</h3>' +
+      '<p class="pair-tip">首次使用需要配对一次。在电脑上打开网易云遥控页面，或双击 start.bat 查看配对信息。</p>' +
+      '<input class="pair-input" id="pairInput" inputmode="numeric" pattern="[0-9]*" maxlength="8" autocomplete="one-time-code" placeholder="8 位配对码" aria-label="8 位配对码">' +
+      '<p class="pair-error" id="pairError">' + esc(message || "") + '</p>' +
+      '<button class="pair-submit" id="pairSubmit">连接</button>' +
+      '<p class="pair-help">扫码打开会自动配对；已配对的设备无需重复输入。</p>' +
+      '</div>';
+    document.body.appendChild(m);
+    var inp = document.getElementById("pairInput");
+    var btn = document.getElementById("pairSubmit");
+    var err = document.getElementById("pairError");
+    function submit() {
+      var code = inp.value.replace(/\D/g, "");
+      if (code.length !== 8) { err.textContent = "请输入电脑上显示的 8 位配对码"; return; }
+      btn.disabled = true; btn.textContent = "正在配对…"; err.textContent = "";
+      claimPairingCode(code).then(function () {
+        onPaired();
+        toast("配对成功");
+      }).catch(function (e) {
+        btn.disabled = false; btn.textContent = "连接";
+        err.textContent = e.message || "配对失败，请重试";
+      });
+    }
+    inp.addEventListener("input", function () {
+      var v = inp.value.replace(/\D/g, "").slice(0, 8);
+      if (v !== inp.value) inp.value = v;
+    });
+    inp.addEventListener("keydown", function (e) { if (e.key === "Enter") submit(); });
+    btn.addEventListener("click", submit);
+    setTimeout(function () { try { inp.focus(); } catch (e) {} }, 100);
+  }
+  function onPaired() {
+    S.paired = true;
+    clearTimeout(S.retryTimer); S.retryTimer = null;
+    var gate = document.getElementById("pairGate");
+    if (gate) gate.parentNode.removeChild(gate);
+    dropSocket();
+    connect();
+    showHome();
+  }
+  function bootstrap() {
+    var hashCode = takeHashCode();
+    if (hashCode) {
+      if (hashCode.length === 8) {
+        claimPairingCode(hashCode).then(onPaired, function (e) {
+          tryLocalPair().then(function (ok) {
+            if (ok) onPaired(); else showPairGate(e.message || "配对失败，请重新输入配对码");
+          });
+        });
+      } else {
+        tryLocalPair().then(function (ok) { if (ok) onPaired(); else showPairGate("配对链接不完整，请输入 8 位配对码"); });
+      }
+      return;
+    }
+    if (S.token) {
+      verifyToken().then(function (res) {
+        if (res === "ok") { onPaired(); return; }
+        if (res === "unauthorized") { setToken(""); bootstrap(); return; }
+        if (!S.paired) setConn(false);
+        S.retryTimer = setTimeout(bootstrap, 2500);
+      });
+      return;
+    }
+    tryLocalPair().then(function (ok) {
+      if (ok) onPaired(); else showPairGate("");
     });
   }
   function modeInfo(id) {
@@ -87,8 +253,10 @@ var S = {
 
   /* ---------- connection ---------- */
   function connect() {
+    if (!S.paired || !S.token) return;
+    if (S.ws && (S.ws.readyState === 0 || S.ws.readyState === 1)) return;
     var proto = location.protocol === "https:" ? "wss" : "ws";
-    var ws = new WebSocket(proto + "://" + location.host + "/ws");
+    var ws = new WebSocket(proto + "://" + location.host + "/ws?token=" + encodeURIComponent(S.token));
     S.ws = ws;
     ws.onmessage = function (e) {
       var d;
@@ -96,7 +264,22 @@ var S = {
       if (d.type !== "state") return;
       applyRemote(d);
     };
-    ws.onclose = function () { setConn(false); setTimeout(connect, 1200); };
+    ws.onclose = function () {
+      if (S.ws !== ws) return;
+      S.ws = null;
+      setConn(false);
+      if (!S.paired) return;
+      clearTimeout(S.reconnectTimer);
+      S.reconnectTimer = setTimeout(function () {
+        if (!S.paired) return;
+        verifyToken().then(function (res) {
+          if (!S.paired) return;
+          if (res === "ok") connect();
+          else if (res === "unauthorized") recoverAuth("配对已失效，请重新输入电脑上的配对码");
+          else S.reconnectTimer = setTimeout(function () { if (S.ws) return; S.paired && connect(); }, 0);
+        });
+      }, 1200);
+    };
     ws.onerror = function () {};
   }
 
@@ -108,6 +291,7 @@ var S = {
     S.track = d.track; S.dur = d.dur || 0; S.pos = d.pos || 0;
     S.qlen = d.qlen || 0; S.qsig = d.qsig || ""; S.href = d.href || ""; S.text = d.text || "";
     S.nick = d.nick || S.nick; S.syncAt = Date.now();
+    if (d.screen) applyScreen(d.screen);
     var busy = d.busy || "";
     if (busy !== S.busy) { S.busy = busy; renderBusy(); }
     setConn(S.conn);
@@ -128,6 +312,54 @@ var S = {
     var dot = $("dot");
     dot.className = "dot " + (on ? "on" : "off");
     dot.title = on ? "已连接电脑客户端" : (S.err || "未连接");
+  }
+
+  /* ---------- remote screen ---------- */
+  function applyScreen(scr) {
+    if (!scr) return;
+    S.screen = {
+      available: !!scr.available, state: scr.state || "awake", guard: scr.guard || "off",
+      display: scr.display || "unknown", reason: scr.reason || "", errorCode: scr.errorCode || "",
+      hotkey: scr.hotkey || "", hotkeyRegistered: !!scr.hotkeyRegistered
+    };
+    renderScreen();
+  }
+
+  function renderScreen() {
+    var b = $("btnScreen");
+    if (!b) return;
+    var scr = S.screen;
+    var guarded = scr.state === "guarded" || scr.state === "pending" || scr.guard === "on";
+    var pending = scr.state === "pending" || S.screenBusy;
+    b.className = "icon-btn screen-btn" + (guarded ? " guarded" : "") + (pending ? " pending" : "") + (scr.available ? "" : " unavailable");
+    b.innerHTML = icon(guarded ? "screenOn" : "screenOff", 20);
+    var label;
+    if (pending) label = scr.state === "pending" ? "正在关闭电脑屏幕" : "正在处理屏幕操作";
+    else if (guarded) label = "电脑屏幕已关闭 · 点此亮屏";
+    else if (!scr.available) label = "远程关屏暂不可用";
+    else label = "一键关闭电脑屏幕";
+    b.title = label;
+    b.setAttribute("aria-label", label);
+  }
+
+  function toggleScreen() {
+    if (S.screenBusy) return;
+    var scr = S.screen;
+    // "on" is always an explicit, idempotent request. While an off request is
+    // pending it is queued behind it, so the screen ends up awake.
+    var wantOn = scr.state !== "awake" || scr.guard === "on";
+    S.screenBusy = true;
+    renderScreen();
+    api("/api/screen/" + (wantOn ? "on" : "off"), {}).then(function (r) {
+      if (r.status) applyScreen(r.status);
+      toast(wantOn ? "电脑屏幕已亮起" : "电脑屏幕已关闭");
+    }).catch(function (e) {
+      if (e.code === "INPUT_CANCELLED") toast("检测到本机键鼠输入，已取消关屏");
+      else if (e.code !== "UNAUTHORIZED") toast(e.message || "屏幕操作失败");
+    }).then(function () {
+      S.screenBusy = false;
+      renderScreen();
+    });
   }
 
   function curPos() {
@@ -487,11 +719,12 @@ var S = {
 
   /* ---------- bindings ---------- */
   function bind() {
+    $("btnScreen").addEventListener("click", toggleScreen);
     $("btnSearch").innerHTML = icon("search", 20);
     $("btnSearch").addEventListener("click", showSearch);
     $("btnPair").innerHTML = icon("link", 20);
     $("btnPair").addEventListener("click", function () {
-      api("/api/pair").then(showPair).catch(function () { toast("获取连接地址失败"); });
+      api("/api/pair").then(showPair).catch(function (e) { if (e && e.code !== "UNAUTHORIZED") toast("获取配对信息失败：" + e.message); });
     });
     $("miniPlay").addEventListener("click", function (e) { e.stopPropagation(); control("toggle"); });
     $("miniNext").addEventListener("click", function (e) { e.stopPropagation(); control("next"); });
@@ -581,11 +814,14 @@ var S = {
     m.className = "pair-modal";
     m.innerHTML = '<div class="pair-card">' +
       '<h3>手机连接电脑</h3>' +
-      '<p class="pair-tip">手机和电脑连同一个 WiFi，用相机扫码打开</p>' +
-      (d.qr ? '<img class="pair-qr" src="' + d.qr + '" alt="二维码">' : '') +
+      '<p class="pair-tip">手机和电脑连同一个 WiFi，用相机扫码即可自动配对</p>' +
+      (d.qr ? '<img class="pair-qr" src="' + d.qr + '" alt="配对二维码">' : '') +
       '<div class="pair-url">' + esc(d.url) + '</div>' +
-      '<div class="pair-actions"><button class="pair-copy" id="pairCopy">复制地址</button>' +
+      (d.pairingCode ? '<div class="pair-code">配对码 <b>' + esc(d.pairingCode) + '</b></div>' : '') +
+      '<p class="pair-sub">旧版 App 或无法扫码时，输上方 8 位配对码。每台设备只需配对一次；配对码相当于连接凭据，请勿发给他人。</p>' +
+      '<div class="pair-actions"><button class="pair-copy" id="pairCopy">复制配对链接</button>' +
       '<button class="pair-ok" id="pairClose">知道了</button></div>' +
+      (S.screen.hotkey ? '<p class="pair-ios">电脑快捷键：' + esc(S.screen.hotkey) + '（需在电脑键盘上按）</p>' : '') +
       (installEvent ? '<button class="pair-install" id="pairInstall">安装到桌面</button>' : '') +
       (isIOS() ? '<p class="pair-ios">iPhone：点下方「分享」→「添加到主屏幕」</p>'
         : (installEvent ? '' : '<p class="pair-ios">安卓：浏览器菜单 →「添加到主屏幕」</p>')) +
@@ -605,9 +841,10 @@ var S = {
     });
     var cp = document.getElementById("pairCopy");
     if (cp) cp.addEventListener("click", function () {
+      var copyText = d.pairUrl || d.url;
       if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(d.url).then(function () { toast("已复制地址"); }, function () { toast(d.url); });
-      } else { toast(d.url); }
+        navigator.clipboard.writeText(copyText).then(function () { toast("已复制配对链接"); }, function () { toast(copyText); });
+      } else { toast(copyText); }
     });
   }
 
@@ -625,8 +862,8 @@ var S = {
 
   /* ---------- boot ---------- */
   bind();
-  connect();
-  showHome();
+  renderScreen();
+  bootstrap();
   setInterval(function () {
     renderProgress();
     if (!$("mini").hidden && S.st === 2) {

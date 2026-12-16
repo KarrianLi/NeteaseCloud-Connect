@@ -6,7 +6,8 @@
   "main": "bridge.js",
   "license": "MIT",
   "scripts": {
-    "start": "node bridge.js"
+    "start": "node bridge.js",
+    "test": "node --test"
   },
   "dependencies": {
     "@neteasecloudmusicapienhanced/api": "^4.41.1",
