@@ -221,7 +221,7 @@ input[type=range]::-moz-range-thumb{width:12px;height:12px;border:0;border-radiu
 .pair-gate{z-index:80}
 .pair-gate .pair-card{max-width:300px}
 .pair-input{width:100%;height:48px;margin:4px 0 0;padding:0 14px;border-radius:13px;border:1px solid var(--line);
-  background:#0d0d11;color:var(--txt);font-size:22px;font-weight:700;letter-spacing:6px;text-align:center;outline:0}
+  background:#0d0d11;color:var(--txt);font-size:18px;font-weight:700;letter-spacing:2px;text-align:center;outline:0}
 .pair-input:focus{border-color:rgba(255,59,78,.65);box-shadow:0 0 0 3px rgba(255,59,78,.14)}
 .pair-input::placeholder{font-size:13px;font-weight:400;letter-spacing:1px;color:var(--dim2)}
 .pair-error{min-height:18px;margin:8px 0 10px;font-size:12px;line-height:1.5;color:#ff7a85}

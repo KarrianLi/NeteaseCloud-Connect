@@ -72,9 +72,9 @@ if not errorlevel 1 (
   call :show_url
   echo.
   echo   Double-click stop.bat to stop it.
-  echo   This window will hide in 10 seconds.
+  echo   Press Enter to hide this window.
   echo.
-  timeout /t 10 /nobreak >nul
+  set /p "WAIT=" >nul
   exit /b 0
 )
 
@@ -95,9 +95,9 @@ call :show_url
 echo.
 echo   Double-click stop.bat to stop it.
 echo   Run start.bat again at any time to see this address.
-echo   This window will hide in 10 seconds.
+echo   Press Enter to hide this window.
 echo.
-timeout /t 10 /nobreak >nul
+set /p "WAIT=" >nul
 exit /b 0
 
 :run_quiet

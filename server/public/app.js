@@ -46,6 +46,7 @@ var S = {
     dragging: false, dragVal: 0, queue: null, ws: null, err: "",
     lyricOn: false, lyricId: "", lyricLines: [], lyricIdx: -1, lyricLoading: false, lyricFetched: false, lyricErr: "",
     lyricOffset: 0, token: "", paired: false, recovering: false, retryTimer: null, reconnectTimer: null,
+    accountReady: false, accountSid: null, accountLoggedIn: false, viewSeq: 0, searchSeq: 0, queueSeq: 0,
     screenBusy: false, screen: { available: false, state: "awake", guard: "off", display: "unknown", reason: "starting", errorCode: "", hotkey: "", hotkeyRegistered: false }
   };
   try { S.token = localStorage.getItem("mr.deviceToken") || ""; } catch (e) {}
@@ -144,7 +145,7 @@ var S = {
     if (!m) return "";
     var raw = m[1];
     try { raw = decodeURIComponent(raw); } catch (e) {}
-    var code = String(raw).replace(/\D/g, "").slice(0, 8);
+    var code = String(raw).replace(/\D/g, "").slice(0, 16);
     try {
       if (window.history && history.replaceState) history.replaceState(null, "", location.pathname + location.search);
       else location.hash = "";
@@ -181,7 +182,7 @@ var S = {
     m.innerHTML = '<div class="pair-card">' +
       '<h3>连接电脑</h3>' +
       '<p class="pair-tip">首次使用需要配对一次。在电脑上打开网易云遥控页面，或双击 start.bat 查看配对信息。</p>' +
-      '<input class="pair-input" id="pairInput" inputmode="numeric" pattern="[0-9]*" maxlength="8" autocomplete="one-time-code" placeholder="8 位配对码" aria-label="8 位配对码">' +
+      '<input class="pair-input" id="pairInput" inputmode="numeric" pattern="[0-9]*" maxlength="16" autocomplete="one-time-code" placeholder="16 位配对码" aria-label="16 位配对码">' +
       '<p class="pair-error" id="pairError">' + esc(message || "") + '</p>' +
       '<button class="pair-submit" id="pairSubmit">连接</button>' +
       '<p class="pair-help">扫码打开会自动配对；已配对的设备无需重复输入。</p>' +
@@ -192,7 +193,7 @@ var S = {
     var err = document.getElementById("pairError");
     function submit() {
       var code = inp.value.replace(/\D/g, "");
-      if (code.length !== 8) { err.textContent = "请输入电脑上显示的 8 位配对码"; return; }
+      if (code.length !== 16) { err.textContent = "请输入电脑上显示的 16 位配对码"; return; }
       btn.disabled = true; btn.textContent = "正在配对…"; err.textContent = "";
       claimPairingCode(code).then(function () {
         onPaired();
@@ -203,7 +204,7 @@ var S = {
       });
     }
     inp.addEventListener("input", function () {
-      var v = inp.value.replace(/\D/g, "").slice(0, 8);
+      var v = inp.value.replace(/\D/g, "").slice(0, 16);
       if (v !== inp.value) inp.value = v;
     });
     inp.addEventListener("keydown", function (e) { if (e.key === "Enter") submit(); });
@@ -222,14 +223,14 @@ var S = {
   function bootstrap() {
     var hashCode = takeHashCode();
     if (hashCode) {
-      if (hashCode.length === 8) {
+      if (hashCode.length === 16) {
         claimPairingCode(hashCode).then(onPaired, function (e) {
           tryLocalPair().then(function (ok) {
             if (ok) onPaired(); else showPairGate(e.message || "配对失败，请重新输入配对码");
           });
         });
       } else {
-        tryLocalPair().then(function (ok) { if (ok) onPaired(); else showPairGate("配对链接不完整，请输入 8 位配对码"); });
+        tryLocalPair().then(function (ok) { if (ok) onPaired(); else showPairGate("配对链接不完整，请输入 16 位配对码"); });
       }
       return;
     }
@@ -285,18 +286,35 @@ var S = {
 
   function applyRemote(d) {
     var prevId = S.track ? String(S.track.id) : "";
+    var accountChanged = false;
     S.conn = !!d.connected;
     S.err = d.err || "";
     S.st = d.st; S.mode = d.mode || S.mode; S.vol = d.vol;
     S.track = d.track; S.dur = d.dur || 0; S.pos = d.pos || 0;
     S.qlen = d.qlen || 0; S.qsig = d.qsig || ""; S.href = d.href || ""; S.text = d.text || "";
-    S.nick = d.nick || S.nick; S.syncAt = Date.now();
+    S.syncAt = Date.now();
+    if (d.account) {
+      var acc = d.account;
+      var sid = String(acc.sid || "");
+      S.accountLoggedIn = !!acc.loggedIn;
+      S.nick = acc.nick || d.nick || "";
+      if (!S.accountReady) {
+        S.accountReady = true; S.accountSid = sid;
+      } else if (sid !== S.accountSid) {
+        S.accountSid = sid;
+        accountChanged = true;
+        resetForAccount(acc);
+      }
+    } else {
+      S.nick = d.nick || S.nick;
+    }
+    $("title").textContent = S.nick || "网易云遥控";
     if (d.screen) applyScreen(d.screen);
     var busy = d.busy || "";
     if (busy !== S.busy) { S.busy = busy; renderBusy(); }
     setConn(S.conn);
     var newId = S.track ? String(S.track.id) : "";
-    if (newId !== prevId) {
+    if (newId !== prevId || accountChanged) {
       S.pos = d.pos || 0; S.syncAt = Date.now();
       S.lyricId = ""; S.lyricFetched = false; S.lyricLoading = false;
       S.lyricLines = []; S.lyricIdx = -1; S.lyricErr = "";
@@ -306,6 +324,21 @@ var S = {
     renderMini();
     renderTransport();
     renderProgress();
+  }
+
+  function resetForAccount(acc) {
+    S.st = 0; S.track = null; S.pos = 0; S.dur = 0; S.busy = "";
+    S.playlistId = null; S.playlist = null; S.queue = null;
+    S.lyricId = ""; S.lyricFetched = false; S.lyricLoading = false;
+    S.lyricLines = []; S.lyricIdx = -1; S.lyricErr = "";
+    S.viewSeq++; S.searchSeq++; S.queueSeq++;
+    if (S.lyricOn) setLyricMode(false);
+    $("queuePanel").hidden = true;
+    $("player").hidden = true;
+    renderBusy(); renderPlayer(); renderMini(); renderTransport(); renderProgress();
+    if (acc && acc.loggedIn) toast("已切换到 " + (S.nick || "新账号") + "，内容已刷新");
+    else toast("电脑端已退出登录，请在电脑上重新登录");
+    showHome();
   }
 
   function setConn(on) {
@@ -446,10 +479,13 @@ var S = {
 
   /* ---------- views ---------- */
   function showHome() {
+    var seq = ++S.viewSeq;
     S.view = "home";
     $("main").innerHTML = '<div class="empty">加载中…</div>';
     api("/api/home").then(function (d) {
+      if (seq !== S.viewSeq) return;
       S.nick = d.nick || S.nick;
+      $("title").textContent = S.nick || "网易云遥控";
       var liked = null, rest = [];
       (d.playlists || []).forEach(function (p) {
         if (p.special) liked = p; else rest.push(p);
@@ -476,6 +512,7 @@ var S = {
       $("main").scrollTop = 0;
       bindHome();
     }).catch(function (e) {
+      if (seq !== S.viewSeq) return;
       $("main").innerHTML = '<div class="empty">读取歌单失败<br>' + esc(e.message) + '</div>';
     });
   }
@@ -504,10 +541,12 @@ var S = {
   }
 
   function showPlaylist(id) {
+    var seq = ++S.viewSeq;
     S.view = "playlist"; S.playlistId = id;
     $("main").innerHTML = '<div class="empty">加载中…</div>';
     $("main").scrollTop = 0;
     api("/api/playlist?id=" + encodeURIComponent(id)).then(function (d) {
+      if (seq !== S.viewSeq) return;
       S.playlist = d;
       var h = "";
       h += '<div class="pl-head"><div class="pl-bg" style="background-image:url(' + esc(d.cover) + ')"></div>';
@@ -545,11 +584,14 @@ var S = {
       });
       markPlaying();
     }).catch(function (e) {
+      if (seq !== S.viewSeq) return;
       $("main").innerHTML = '<div class="empty">读取歌单失败<br>' + esc(e.message) + '</div>';
     });
   }
 
   function showSearch() {
+    var seq = ++S.viewSeq;
+    S.searchSeq++;
     S.view = "search";
     $("main").innerHTML = '<div class="pl-top"><button class="back" id="sBack">' + icon("back", 20) + '</button><div class="ttl">搜索</div></div>' +
       '<div class="search-bar">' + icon("search", 17) + '<input id="sInput" placeholder="搜索歌曲 / 歌手" autocomplete="off"></div>' +
@@ -561,16 +603,18 @@ var S = {
     inp.addEventListener("input", function () {
       clearTimeout(timer);
       var q = inp.value.trim();
-      if (!q) { $("sResult").innerHTML = ""; return; }
-      timer = setTimeout(function () { doSearch(q); }, 320);
+      if (!q) { S.searchSeq++; $("sResult").innerHTML = ""; return; }
+      timer = setTimeout(function () { doSearch(q, seq); }, 320);
     });
-    inp.addEventListener("keydown", function (e) { if (e.key === "Enter") { clearTimeout(timer); doSearch(inp.value.trim()); } });
+    inp.addEventListener("keydown", function (e) { if (e.key === "Enter") { clearTimeout(timer); doSearch(inp.value.trim(), seq); } });
   }
 
-  function doSearch(q) {
-    if (!q) return;
+  function doSearch(q, seq) {
+    if (!q || seq !== S.viewSeq) return;
+    var searchSeq = ++S.searchSeq;
     $("sResult").innerHTML = '<div class="empty">搜索中…</div>';
     api("/api/search?q=" + encodeURIComponent(q)).then(function (d) {
+      if (seq !== S.viewSeq || searchSeq !== S.searchSeq) return;
       var h = '<div class="tracks">';
       if (!d.songs.length) h += '<div class="empty">没有结果</div>';
       d.songs.forEach(function (s, i) {
@@ -589,7 +633,10 @@ var S = {
           }).catch(function (e) { S.busy = ""; renderBusy(); toast("点播失败：" + e.message); });
         });
       });
-    }).catch(function (e) { $("sResult").innerHTML = '<div class="empty">搜索失败<br>' + esc(e.message) + '</div>'; });
+    }).catch(function (e) {
+      if (seq !== S.viewSeq || searchSeq !== S.searchSeq) return;
+      $("sResult").innerHTML = '<div class="empty">搜索失败<br>' + esc(e.message) + '</div>';
+    });
   }
 
   /* ---------- player sheet ---------- */
@@ -689,9 +736,11 @@ var S = {
   }
 
   function openQueue() {
+    var seq = ++S.queueSeq;
     $("queuePanel").hidden = false;
     $("queueList").innerHTML = '<div class="empty">加载中…</div>';
     api("/api/queue").then(function (d) {
+      if (seq !== S.queueSeq || $("queuePanel").hidden) return;
       S.queue = d.items || [];
       $("qCount").textContent = S.queue.length + " 首";
       var h = "";
@@ -713,6 +762,7 @@ var S = {
       var cur = $("queueList").querySelector(".q-item.on");
       if (cur && cur.scrollIntoView) cur.scrollIntoView({ block: "center" });
     }).catch(function (e) {
+      if (seq !== S.queueSeq || $("queuePanel").hidden) return;
       $("queueList").innerHTML = '<div class="empty">读取队列失败<br>' + esc(e.message) + '</div>';
     });
   }
@@ -818,7 +868,7 @@ var S = {
       (d.qr ? '<img class="pair-qr" src="' + d.qr + '" alt="配对二维码">' : '') +
       '<div class="pair-url">' + esc(d.url) + '</div>' +
       (d.pairingCode ? '<div class="pair-code">配对码 <b>' + esc(d.pairingCode) + '</b></div>' : '') +
-      '<p class="pair-sub">旧版 App 或无法扫码时，输上方 8 位配对码。每台设备只需配对一次；配对码相当于连接凭据，请勿发给他人。</p>' +
+      '<p class="pair-sub">旧版 App 或无法扫码时，输上方 16 位配对码。每台设备只需配对一次；配对码相当于连接凭据，请勿发给他人。</p>' +
       '<div class="pair-actions"><button class="pair-copy" id="pairCopy">复制配对链接</button>' +
       '<button class="pair-ok" id="pairClose">知道了</button></div>' +
       (S.screen.hotkey ? '<p class="pair-ios">电脑快捷键：' + esc(S.screen.hotkey) + '（需在电脑键盘上按）</p>' : '') +

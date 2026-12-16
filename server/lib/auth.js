@@ -5,6 +5,7 @@
 // app and claiming a pairing code) must present a device token. Tokens are random
 // 256-bit values; only their SHA-256 hashes are persisted. The short pairing code
 // is shown on the PC and is protected against guessing by a per-IP rate limit.
+// A fresh 16-digit code is drawn from the OS CSPRNG for every installation.
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
@@ -13,6 +14,8 @@ const MAX_DEVICES = 24;
 const MAX_FAILURES = 8;
 const FAILURE_WINDOW_MS = 10 * 60 * 1000;
 const LOCKOUT_MS = 60 * 1000;
+const AUTH_VERSION = 2;
+const PAIRING_CODE_DIGITS = 16;
 
 function sha256(value) {
   return crypto.createHash("sha256").update(value).digest("hex");
@@ -30,8 +33,18 @@ function isLoopback(address) {
   return a === "127.0.0.1" || a === "::1" || a === "::ffff:127.0.0.1";
 }
 
-function newPairingCode() {
+function newPairingChunk() {
   return String(crypto.randomInt(0, 100000000)).padStart(8, "0");
+}
+
+function newPairingCode() {
+  // Two independent 8-digit CSPRNG draws: uniform over all 10^16 values.
+  return newPairingChunk() + newPairingChunk();
+}
+
+function readDevices(raw) {
+  return raw.filter(function (d) { return d && typeof d.hash === "string" && d.hash.length === 64; })
+    .map(function (d) { return { id: String(d.id || ""), hash: d.hash, createdAt: Number(d.createdAt) || Date.now() }; });
 }
 
 function createAuth(dataDir, options) {
@@ -43,20 +56,22 @@ function createAuth(dataDir, options) {
   let data = null;
   try {
     const raw = JSON.parse(fs.readFileSync(authFile, "utf8"));
-    if (raw && raw.version === 1 && /^\d{8}$/.test(raw.pairingCode || "") && Array.isArray(raw.devices)) {
+    if (raw && raw.version === AUTH_VERSION && new RegExp("^\\d{" + PAIRING_CODE_DIGITS + "}$").test(raw.pairingCode || "") && Array.isArray(raw.devices)) {
       data = {
-        version: 1,
+        version: AUTH_VERSION,
         pairingCode: raw.pairingCode,
-        devices: raw.devices.filter(function (d) { return d && typeof d.hash === "string" && d.hash.length === 64; })
-          .map(function (d) { return { id: String(d.id || ""), hash: d.hash, createdAt: Number(d.createdAt) || Date.now() }; })
+        devices: readDevices(raw.devices)
       };
+    } else if (raw && raw.version === 1 && /^\d{8}$/.test(raw.pairingCode || "") && Array.isArray(raw.devices)) {
+      // Upgrade an older install to a fresh, stronger code without unpairing its devices.
+      data = { version: AUTH_VERSION, pairingCode: newPairingCode(), devices: readDevices(raw.devices) };
     }
   } catch (e) {
     if (e && e.code !== "ENOENT") {
       try { fs.copyFileSync(authFile, authFile + ".broken-" + Date.now()); } catch (ignore) {}
     }
   }
-  if (!data) data = { version: 1, pairingCode: newPairingCode(), devices: [] };
+  if (!data) data = { version: AUTH_VERSION, pairingCode: newPairingCode(), devices: [] };
 
   function persist() {
     const tmp = authFile + ".tmp";
@@ -109,7 +124,7 @@ function createAuth(dataDir, options) {
     if (a && (now - a.firstAt > FAILURE_WINDOW_MS)) a = null;
     if (!a) { a = { count: 0, firstAt: now, lockedUntil: 0 }; attempts.set(key, a); }
     const code = String(rawCode == null ? "" : rawCode).replace(/[\s-]/g, "");
-    if (!/^\d{8}$/.test(code) || !safeEqualText(code, data.pairingCode)) {
+    if (!new RegExp("^\\d{" + PAIRING_CODE_DIGITS + "}$").test(code) || !safeEqualText(code, data.pairingCode)) {
       a.count++;
       if (a.count >= MAX_FAILURES) {
         a.lockedUntil = now + LOCKOUT_MS;

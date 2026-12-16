@@ -16,7 +16,7 @@ test("pairing code is stored for the PC and tokens are persisted only as hashes"
   try {
     const auth = createAuth(dir);
     const code = auth.pairingCode();
-    assert.match(code, /^\d{8}$/);
+    assert.match(code, /^\d{16}$/);
     assert.equal(fs.readFileSync(auth.codeFile, "utf8").trim(), code);
     assert.equal(auth.verify("not-a-token"), false);
     assert.equal(auth.claim("not-a-code", "10.0.0.2").ok, false);
@@ -44,12 +44,57 @@ test("pairing code is stored for the PC and tokens are persisted only as hashes"
   }
 });
 
+test("every installation generates an independent 16-digit random pairing code", () => {
+  const dirs = [];
+  try {
+    const codes = new Set();
+    for (let i = 0; i < 64; i++) {
+      const dir = tempDir();
+      dirs.push(dir);
+      const code = createAuth(dir).pairingCode();
+      assert.match(code, /^\d{16}$/);
+      assert.equal(fs.readFileSync(path.join(dir, "pairing-code.txt"), "utf8").trim(), code);
+      codes.add(code);
+    }
+    assert.equal(codes.size, dirs.length, "fresh installations must not share a pairing code");
+  } finally {
+    for (const dir of dirs) fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("legacy 8-digit pairing data migrates to a fresh code while keeping paired devices", () => {
+  const dir = tempDir();
+  try {
+    const legacyToken = "legacy-device-token";
+    const legacyHash = require("../lib/auth").sha256(legacyToken);
+    fs.writeFileSync(path.join(dir, "auth.json"), JSON.stringify({
+      version: 1,
+      pairingCode: "12345678",
+      devices: [{ id: "old-phone", hash: legacyHash, createdAt: 1234 }]
+    }), "utf8");
+
+    const auth = createAuth(dir);
+    const code = auth.pairingCode();
+    assert.match(code, /^\d{16}$/);
+    assert.notEqual(code, "12345678");
+    assert.equal(auth.verify(legacyToken), true);
+    assert.equal(auth.deviceCount(), 1);
+    assert.equal(auth.claim("12345678", "10.0.0.5").ok, false);
+    const disk = JSON.parse(fs.readFileSync(auth.authFile, "utf8"));
+    assert.equal(disk.version, 2);
+    assert.equal(disk.pairingCode, code);
+    assert.equal(disk.devices[0].hash, legacyHash);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("pairing guesses are rate limited per source address", () => {
   const dir = tempDir();
   try {
     const auth = createAuth(dir);
     const code = auth.pairingCode();
-    const wrong = code === "00000000" ? "11111111" : "00000000";
+    const wrong = code === "0000000000000000" ? "1111111111111111" : "0000000000000000";
     for (let i = 0; i < 7; i++) {
       assert.equal(auth.claim(wrong, "10.0.0.9").status, 401);
     }
